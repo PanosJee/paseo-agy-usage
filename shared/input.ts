@@ -1,13 +1,10 @@
 import { z } from "zod";
 
-// Inputs are persisted by Paseo. Only store locators belong here, never tokens.
-export const credentialStoreSchema = z.enum([
-  "windows-credential-manager",
-  "macos-keychain",
-  "secret-service",
-]);
+// Inputs are persisted by Paseo. Store only the resolved CLI binary locator, never credentials.
+export const inputSchema = z
+  .object({
+    binary: z.string().min(1),
+  })
+  .strict();
 
-export const inputSchema = z.object({ store: credentialStoreSchema }).strict();
-
-export type CredentialStore = z.infer<typeof credentialStoreSchema>;
 export type AntigravityUsageInput = z.infer<typeof inputSchema>;

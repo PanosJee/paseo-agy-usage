@@ -4,107 +4,186 @@ import {
   windowFromUsedPct,
   type UsageDetail,
   type UsageReport,
+  type UsageWindow,
 } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
-import { timestampMs } from "./probe.js";
 import { UsageError } from "./errors.js";
+import { timestampMs } from "./probe.js";
 
-// These period names are justified by the API's bucketId, not response order or
-// time until reset. durationMs is not part of Paseo 0.11's UsageWindow contract.
-const BUCKETS: readonly { id: string; label: string; shortLabel: string; optional?: true }[] = [
-  { id: "gemini-5h", label: "Gemini · 5h", shortLabel: "Gemini 5h" },
-  { id: "gemini-weekly", label: "Gemini · Weekly", shortLabel: "Gemini wk" },
-  { id: "3p-5h", label: "Claude & GPT · 5h", shortLabel: "3P 5h" },
-  { id: "3p-weekly", label: "Claude & GPT · Weekly", shortLabel: "3P wk" },
-  // Paid plans meter Gemini 4 Argon in a pool of its own. Other logins do not report it.
-  { id: "gemini-argon-wtu-weekly", label: "Gemini 4 Argon · Weekly", shortLabel: "Argon wk", optional: true },
-];
+const KNOWN_BUCKETS: Record<
+  string,
+  { label: string; shortLabel: string; durationSeconds?: number; order: number }
+> = {
+  "gemini-5h": {
+    label: "Gemini · 5h",
+    shortLabel: "Gemini 5h",
+    durationSeconds: 5 * 3600,
+    order: 1,
+  },
+  "gemini-weekly": {
+    label: "Gemini · Weekly",
+    shortLabel: "Gemini wk",
+    durationSeconds: 7 * 24 * 3600,
+    order: 2,
+  },
+  "3p-5h": {
+    label: "Claude & GPT · 5h",
+    shortLabel: "3P 5h",
+    durationSeconds: 5 * 3600,
+    order: 3,
+  },
+  "3p-weekly": {
+    label: "Claude & GPT · Weekly",
+    shortLabel: "3P wk",
+    durationSeconds: 7 * 24 * 3600,
+    order: 4,
+  },
+  "gemini-argon-wtu-weekly": {
+    label: "Gemini 4 Argon · Weekly",
+    shortLabel: "Argon wk",
+    durationSeconds: 7 * 24 * 3600,
+    order: 5,
+  },
+};
 
-const summarySchema = z.object({ groups: z.array(z.unknown()) });
-const groupSchema = z.object({ buckets: z.array(z.unknown()) });
 const bucketSchema = z.object({
-  bucketId: z.string(),
-  remainingFraction: z.unknown().optional(),
-  resetTime: z.unknown().optional(),
+  id: z.string().min(1),
+  name: z.string().optional(),
+  window: z.string().optional(),
+  remaining_fraction: z.unknown().optional(),
+  reset_time: z.unknown().optional(),
 });
-type Bucket = z.infer<typeof bucketSchema>;
 
-export function readTierLabel(document: unknown): string | null {
-  const tier = z.object({ id: z.string().min(1) });
-  const parsed = z.object({
-    g1Tier: z.unknown().optional(),
-    paidTier: z.unknown().optional(),
-    currentTier: z.unknown().optional(),
-  }).safeParse(document);
-  if (!parsed.success) return null;
-  const root = parsed.data;
-  // currentTier alone is Code Assist's plan, often free even for a paid
-  // Antigravity user. Prefer the consumer Google One fields when present.
-  const id = typeof root.g1Tier === "string" && root.g1Tier !== "" ? root.g1Tier
-    : tier.safeParse(root.paidTier).data?.id ?? tier.safeParse(root.currentTier).data?.id;
-  if (!id) return null;
-  const names: Record<string, string> = {
-    "free-tier": "Free tier",
-    "standard-tier": "Standard tier",
-    "g1-pro-tier": "Google AI Pro",
-    "g1-ultra-tier": "Google AI Ultra",
-  };
-  return Object.hasOwn(names, id) ? names[id] ?? id : id;
+const groupSchema = z.object({
+  name: z.string(),
+  buckets: z.array(bucketSchema),
+});
+
+const cliPayloadSchema = z.object({
+  status: z.string(),
+  error: z.string().optional(),
+  command: z
+    .object({
+      name: z.string().optional(),
+      data: z
+        .object({
+          groups: z.array(groupSchema).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+function durationForWindow(windowName: string | undefined): number | undefined {
+  if (windowName === "5h") return 5 * 3600;
+  if (windowName === "weekly") return 7 * 24 * 3600;
+  return undefined;
 }
 
-export function mapQuotaSummary(
-  document: unknown,
-  planLabel: string | null = null,
-): UsageReport {
-  const parsed = summarySchema.safeParse(document);
-  if (!parsed.success) throw new UsageError("Antigravity returned an invalid quota summary (expected groups).");
-  const byId = new Map<string, Bucket>();
-  for (const rawGroup of parsed.data.groups) {
-    const group = groupSchema.safeParse(rawGroup);
-    if (!group.success) throw new UsageError("Antigravity returned an invalid quota group (expected buckets).");
-    for (const rawBucket of group.data.buckets) {
-      const bucket = bucketSchema.safeParse(rawBucket);
-      if (bucket.success && !byId.has(bucket.data.bucketId)) byId.set(bucket.data.bucketId, bucket.data);
+export function extractJsonObject(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const candidate = line.trim();
+      if (!candidate.startsWith("{")) continue;
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        continue;
+      }
     }
+    return null;
   }
-  if (!BUCKETS.some(({ id }) => byId.has(id))) {
-    return unavailable({ kind: "no_quota", detail: "Antigravity did not report the Gemini or Claude & GPT quota pools for this login." });
+}
+
+export function mapCliUsageOutput(rawStdout: string, nowIso?: string): UsageReport {
+  const json = extractJsonObject(rawStdout);
+  if (!json) {
+    throw new UsageError("Antigravity CLI did not return valid JSON for /usage.");
   }
 
-  const windows = BUCKETS.filter(({ id, optional }) => !optional || byId.has(id)).map(({ id, label, shortLabel }) => {
-    const bucket = byId.get(id);
-    const remaining = bucket?.remainingFraction;
-    const usedPct = typeof remaining === "number" && Number.isFinite(remaining)
-      ? Math.max(0, Math.min(100, (1 - remaining) * 100)) : null;
-    const resetsAtMs = timestampMs(bucket?.resetTime);
-    return windowFromUsedPct({
-      id,
-      label,
-      shortLabel,
-      summary: true,
-      utilizationPct: usedPct,
-      resetsAt: resetsAtMs === null ? null : new Date(resetsAtMs).toISOString(),
-      tone: toneFromUsedPct(usedPct),
+  const parsed = cliPayloadSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new UsageError("Antigravity CLI returned an unsupported /usage JSON shape.");
+  }
+
+  const payload = parsed.data;
+  if (payload.status !== "SUCCESS") {
+    const message = payload.error?.trim() || "Antigravity CLI /usage failed.";
+    if (/sign in|unauthenticated|unauthorized|login|401/i.test(message)) {
+      return unavailable({ kind: "rejected", status: 401, refreshedBy: "agy" });
+    }
+    throw new UsageError(message);
+  }
+
+  const groups = payload.command?.data?.groups ?? [];
+  const entries: Array<{ order: number; window: UsageWindow }> = [];
+  const seen = new Set<string>();
+
+  for (const group of groups) {
+    for (const bucket of group.buckets) {
+      if (seen.has(bucket.id)) continue;
+      seen.add(bucket.id);
+
+      const known = KNOWN_BUCKETS[bucket.id];
+      const remaining = bucket.remaining_fraction;
+      const usedPct =
+        typeof remaining === "number" && Number.isFinite(remaining)
+          ? Math.max(0, Math.min(100, (1 - remaining) * 100))
+          : null;
+
+      const label = known?.label ?? `${group.name} · ${bucket.window ?? bucket.name ?? bucket.id}`;
+      const shortLabel = known?.shortLabel ?? (bucket.window ?? bucket.id);
+      const durationSeconds = known?.durationSeconds ?? durationForWindow(bucket.window);
+      const resetsAtMs = timestampMs(bucket.reset_time);
+
+      entries.push({
+        order: known?.order ?? 100 + entries.length,
+        window: windowFromUsedPct({
+          id: bucket.id,
+          label,
+          shortLabel,
+          summary: true,
+          utilizationPct: usedPct,
+          ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+          resetsAt: resetsAtMs === null ? null : new Date(resetsAtMs).toISOString(),
+          tone: toneFromUsedPct(usedPct),
+        }),
+      });
+    }
+  }
+
+  if (entries.length === 0) {
+    return unavailable({
+      kind: "no_quota",
+      detail: "Antigravity CLI did not report any quota windows for this login.",
     });
-  });
+  }
+
+  entries.sort((a, b) => a.order - b.order);
+  const windows = entries.map((entry) => entry.window);
+
   if (windows.every((window) => window.usedPct === null)) {
-    throw new UsageError("Antigravity quota buckets contain no valid remainingFraction readings.");
+    throw new UsageError("Antigravity quota buckets contain no valid remaining_fraction readings.");
   }
+
   const details: UsageDetail[] = [];
-  if (planLabel === "Free tier") {
+  if (windows.some((window) => window.usedPct === null)) {
     details.push({
-      id: "free-tier-note",
-      label: "Free tier",
-      value: "On free plans the 5h buckets may stay at full remaining quota; use the weekly buckets to track consumption.",
+      id: "missing-buckets",
+      label: "Quota data",
+      value: "Some quota buckets had no valid reading; their usage is unknown, not zero.",
     });
   }
-  if (windows.some((window) => window.usedPct === null)) {
-    details.push({ id: "missing-buckets", label: "Quota data", value: "Some quota buckets were omitted or had no valid reading; their usage is unknown, not zero." });
-  }
+
   return {
     status: "available",
-    ...(planLabel ? { planLabel } : {}),
+    ...(nowIso ? { observedAt: nowIso } : {}),
     windows,
-    details,
+    ...(details.length > 0 ? { details } : {}),
   };
 }
